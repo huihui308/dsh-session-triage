@@ -492,9 +492,24 @@ window.__ModuleLoader__.load({
     let syncPushing = false
     let syncDirty = false
 
+    /* Unread timestamps are completion times, not Session update times. A
+       Session file can be touched a few hundred milliseconds after the user
+       opened it (or later by title/metadata writes). Keeping those stale
+       unread entries out of the persisted document prevents them from coming
+       back after a restart and beats the old updatedAt comparison. */
+    const unreadAfterSeen = () => {
+      const read = seen.getSnapshot()
+      const out = {}
+      for (const [id, at] of Object.entries(unread.getSnapshot())) {
+        if (typeof read[id] === 'number' && read[id] >= at) continue
+        out[id] = at
+      }
+      return out
+    }
+
     const boardState = () => ({
       version: 1,
-      unread: unread.getSnapshot(),
+      unread: unreadAfterSeen(),
       seen: seen.getSnapshot(),
       triage: triage.getSnapshot(),
       running: running.getSnapshot(),
@@ -1088,6 +1103,12 @@ window.__ModuleLoader__.load({
             })
           }
         }
+        /* Drop remote unread marks the host already knows the user has read.
+           This also handles entries left behind before this version shipped. */
+        for (const [id, at] of Object.entries(remoteUnread)) {
+          const readAt = seen.get(id)
+          if (typeof readAt === 'number' && readAt >= at) delete remoteUnread[id]
+        }
         const hasRemote = Object.keys(remoteUnread).length > 0 || Object.keys(remoteTriage).length > 0
         const remoteSavedAt = typeof doc.savedAt === 'number' ? doc.savedAt : 0
         // A removal has no entry to carry its own timestamp. A local triage
@@ -1110,6 +1131,12 @@ window.__ModuleLoader__.load({
         } else if (Object.keys(unread.getSnapshot()).length > 0 || Object.keys(triage.getSnapshot()).length > 0) {
           // One-time migration for installs that only ever wrote localStorage.
           migrated = true
+        }
+        /* The local fallback may carry the same stale marks; prune it too so
+           the next push cleans the host document. */
+        const readAt = seen.getSnapshot()
+        for (const [id, at] of Object.entries(unread.getSnapshot())) {
+          if (typeof readAt[id] === 'number' && readAt[id] >= at) unread.remove(id)
         }
         adoptRunning(doc)
         return migrated
@@ -2097,10 +2124,17 @@ window.__ModuleLoader__.load({
               : interruptedEntry !== undefined ? interruptedEntry.at : now
             const seenAt = seenState[id]
             const interruptedFlag = interruptedEntry !== undefined && !running
+            const hasUnreadMark = Object.prototype.hasOwnProperty.call(unreadState, id)
+            /* Compare against when the unread result arrived. Session.updatedAt
+               can move later (a bookkeeping write right after opening, title
+               generation, etc.); using it made freshly read rows look unread
+               again once the host copy restored their old unread mark. */
+            const unreadAt = hasUnreadMark ? unreadState[id] : updatedAt
+            const coveredByRead = typeof seenAt === 'number'
+              && unreadAt <= seenAt + (hasUnreadMark ? 0 : 1500)
             const unreadFlag = !interruptedFlag && !running
-              && ((status !== undefined && status.completionUnread === true)
-                || Object.prototype.hasOwnProperty.call(unreadState, id))
-              && !(typeof seenAt === 'number' && updatedAt <= seenAt)
+              && ((status !== undefined && status.completionUnread === true) || hasUnreadMark)
+              && !coveredByRead
             const age = now - updatedAt
             let group
             // Recovery takes precedence over a manual triage colour: an

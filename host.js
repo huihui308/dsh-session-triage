@@ -54,6 +54,15 @@ function trim(record, stamp) {
     .slice(0, MAX_ENTRIES))
 }
 
+function mergeSeen(current, incoming) {
+  const out = { ...current }
+  for (const [id, at] of Object.entries(incoming)) {
+    const previous = out[id]
+    if (typeof previous !== 'number' || at > previous) out[id] = at
+  }
+  return trim(out, (at) => at)
+}
+
 function normalize(raw) {
   const source = raw !== null && typeof raw === 'object' ? raw : {}
   const unread = {}
@@ -109,6 +118,7 @@ async function readState() {
 }
 
 let queue = Promise.resolve()
+let mutateQueue = Promise.resolve()
 
 /** 原子写 + 600 权限；并发写入串行化，失败不阻塞后续写入。 */
 function saveState(doc) {
@@ -123,6 +133,28 @@ function saveState(doc) {
   }
   queue = queue.then(write, write)
   return queue
+}
+
+/* Read-merge-write is serialized with other mutations. Seen timestamps are
+   monotonic and survive a PUT from an older client that did not send a seen
+   table at all; without this, one stale tab could erase the whole read state
+   on every restart. */
+function mergeAndSave(parsed) {
+  const run = async () => {
+    const current = await readState()
+    const incoming = normalize(parsed)
+    const seen = mergeSeen(current.seen, incoming.seen)
+    const unread = { ...incoming.unread }
+    for (const [id, at] of Object.entries(unread)) {
+      if (typeof seen[id] === 'number' && seen[id] >= at) delete unread[id]
+    }
+    const doc = { ...incoming, seen, unread }
+    await saveState(doc)
+    return doc
+  }
+  const next = mutateQueue.then(run, run)
+  mutateQueue = next.catch(() => {})
+  return next
 }
 
 function json(res, status, body, head = false) {
@@ -178,8 +210,7 @@ export function apply(ctx) {
             if (error.status !== undefined) return json(res, error.status, { error: String(error.message) })
             return json(res, 400, { error: 'invalid json' })
           }
-          const doc = normalize(parsed)
-          await saveState(doc)
+          const doc = await mergeAndSave(parsed)
           return json(res, 200, { savedAt: doc.savedAt })
         }
         return json(res, 404, { error: 'not found' })
